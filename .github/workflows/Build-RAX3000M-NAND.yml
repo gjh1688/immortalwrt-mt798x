@@ -12,7 +12,7 @@
 
 name: Build ImmortalWrt RAX3000M NAND (MT798X)
 
-on:
+off:
   workflow_dispatch:
   schedule:
     - cron: '0 18 * * *'   # 每天 UTC 18:00 = 北京时间次日 02:00，可按需要改
