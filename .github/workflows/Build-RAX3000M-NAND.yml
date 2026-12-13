@@ -12,10 +12,12 @@
 
 name: Build ImmortalWrt RAX3000M NAND (MT798X)
 
-off:
+on:
   workflow_dispatch:
-  schedule:
-    - cron: '0 18 * * *'   # 每天 UTC 18:00 = 北京时间次日 02:00，可按需要改
+  # 定时自动编译已取消（只保留手动触发）。
+  # 如需恢复，取消下面两行注释即可；cron 为 UTC，北京时间 = UTC+8。
+  # schedule:
+  #   - cron: '0 18 * * *'   # 每天 UTC 18:00 = 北京时间次日 02:00
 
 # 允许上传 Releases（新仓库默认 token 可能只读，显式声明更稳）
 permissions:
