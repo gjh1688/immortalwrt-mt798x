@@ -151,12 +151,28 @@ jobs:
         if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
         run: |
           SRC=$OPENWRT_PATH/bin/targets/mediatek/mt7981
+          echo "=== 编译产物目录 ==="
+          ls -lh "$SRC" || { echo "ERROR: 产物目录不存在，编译可能未生成固件"; exit 1; }
           cd "$SRC"
-          # 只挑 NAND 版（排除 rax3000m-emmc 算力版）：
-          # 匹配 *-cmcc_rax3000m-squashfs-*.bin，emmc 文件名含 -emmc- 不会被匹配
+
+          # 匹配 RAX3000M NAND（精确排除 emmc / 其他机型），无匹配时不让 cp 的失败中断脚本
           mkdir -p $GITHUB_WORKSPACE/firmware
-          cp -f *-cmcc_rax3000m-squashfs-*.bin $GITHUB_WORKSPACE/firmware/ 2>/dev/null
+          shopt -s nullglob
+          bins=(*-cmcc_rax3000m-squashfs-factory.bin *-cmcc_rax3000m-squashfs-sysupgrade.bin)
+          shopt -u nullglob
+          if [ ${#bins[@]} -eq 0 ]; then
+            echo "ERROR: 未找到 *-cmcc_rax3000m-squashfs-*.bin，请检查上方产物目录与机型配置"
+            echo "DEBUG: 目录内所有 .bin 文件："
+            find "$SRC" -maxdepth 1 -name '*.bin' -printf '%f\n' || true
+            exit 1
+          fi
+          for f in "${bins[@]}"; do cp -f "$f" $GITHUB_WORKSPACE/firmware/; done
           cp -f sha256sums $GITHUB_WORKSPACE/firmware/ 2>/dev/null || true
+
+          # 只有确实复制到了固件才设置路径与成功标记，避免发布步骤拿到空路径
+          if [ -z "$(ls -A $GITHUB_WORKSPACE/firmware/*.bin 2>/dev/null)" ]; then
+            echo "ERROR: firmware 目录无有效固件"; exit 1
+          fi
           echo "FIRMWARE_PATH=$GITHUB_WORKSPACE/firmware" >> $GITHUB_ENV
           echo "status=success" >> $GITHUB_OUTPUT
           echo "=== RAX3000M NAND 产物 ==="
@@ -171,7 +187,7 @@ jobs:
 
       - name: 生成 Release 说明
         id: tag
-        if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+        if: env.UPLOAD_RELEASE == 'true' && steps.organize.outputs.status == 'success' && !cancelled()
         run: |
           echo "release_tag=$(date +'%Y.%m.%d-%H%M')" >> $GITHUB_OUTPUT
           cat > release.txt <<EOF
@@ -196,13 +212,13 @@ jobs:
 
       - name: 发布到 Releases
         uses: ncipollo/release-action@v1
-        if: steps.tag.outputs.status == 'success' && !cancelled()
+        if: steps.tag.outputs.status == 'success' && steps.organize.outputs.status == 'success' && !cancelled()
         with:
           name: RAX3000M-NAND ${{ env.FILE_DATE }}
           tag: ${{ steps.tag.outputs.release_tag }}
           allowUpdates: true
           token: ${{ secrets.GITHUB_TOKEN }}
-          artifacts: ${{ env.FIRMWARE_PATH }}/*
+          artifacts: ${{ env.FIRMWARE_PATH }}/*.bin
           bodyFile: release.txt
 
       - name: 清理旧的 workflow 运行记录
