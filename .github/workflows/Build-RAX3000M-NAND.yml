@@ -1,0 +1,212 @@
+# 云编译 ImmortalWrt MT798X —— CMCC RAX3000M (NAND 版)
+#
+# 移植自 haiibo/OpenWrt 的「多设备固件云编译」结构：
+#   checkout -> 初始化环境 -> 拉源码 -> feeds -> 载入配置 -> 下载 -> 编译 -> 整理 -> 上传
+# 针对 hanwckf/immortalwrt-mt798x 做了三处关键适配：
+#   1. 源码分支用 openwrt-21.02（该仓库默认分支，不是 master）
+#   2. 配置用自建精简版 defconfig-mt7981-rax3000m-minimal.config（单机型，保留 mtwifi 与硬件加速）
+#   3. 依赖装包改为内联列表（haiibo 用的 is.gd/depends_ubuntu_2204 短链已 404）
+#
+# 使用方法：把精简 config 放到源码仓库 defconfig/ 下，本文件放进 .github/workflows/，
+# 到 Actions 页手动 Run workflow，完成后在 Artifacts / Releases 下载。
+
+name: Build ImmortalWrt RAX3000M NAND (MT798X, 精简版)
+
+on:
+  workflow_dispatch:
+  # 定时自动编译已取消（只保留手动触发）。
+  # 如需恢复，取消下面两行注释即可；cron 为 UTC，北京时间 = UTC+8。
+  # schedule:
+  #   - cron: '0 18 * * *'   # 每天 UTC 18:00 = 北京时间次日 02:00
+
+# 允许上传 Releases（新仓库默认 token 可能只读，显式声明更稳）
+permissions:
+  contents: write
+
+env:
+  # 关键：指向自己的 fork，否则你在仓库里改的 config 不会被编译读取
+  REPO_URL: https://github.com/gjh1688/immortalwrt-mt798x
+  REPO_BRANCH: openwrt-21.02
+  # 精简配置：单机型 RAX3000M NAND（关闭 MULTI_PROFILE），保留 mtwifi + 硬件加速
+  # 需先把 defconfig-mt7981-rax3000m-minimal.config 上传到该仓库的 defconfig/ 目录
+  CONFIG_FILE: defconfig/mt7981-rax3000m-minimal.config
+  # 在精简配置基础上继续移除的包名（空格分隔），留空=使用已上传的精简配置。
+  # 注意：不要移除 mtwifi-cfg / kmod-mt_wifi / kmod-mediatek_hnat / luci-app-turboacc-mtk
+  REMOVE_PACKAGES: ''
+  UPLOAD_BIN_DIR: false
+  UPLOAD_FIRMWARE: true
+  UPLOAD_RELEASE: true
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: 检出本仓库
+        uses: actions/checkout@main
+
+      - name: 初始化编译环境
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib \
+            git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf python2.7 python3 \
+            python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+          sudo timedatectl set-timezone "$TZ"
+          sudo mkdir -p /workdir
+          sudo chown $USER:$GROUPS /workdir
+
+      - name: 拉取源码
+        working-directory: /workdir
+        run: |
+          df -hT $PWD
+          git clone --depth=1 $REPO_URL -b $REPO_BRANCH openwrt
+          ln -sfn /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+          cd openwrt
+          echo "OPENWRT_PATH=/workdir/openwrt" >> $GITHUB_ENV
+          echo "COMMIT_HASH=$(git rev-parse HEAD)" >> $GITHUB_ENV
+          echo "COMMIT_DATE=$(git show -s --date=short --format='%ci')" >> $GITHUB_ENV
+
+      - name: 更新 feeds
+        run: cd $OPENWRT_PATH && ./scripts/feeds update -a
+
+      - name: 安装 feeds
+        run: cd $OPENWRT_PATH && ./scripts/feeds install -a
+
+      - name: 载入精简配置
+        run: |
+          cd $OPENWRT_PATH
+          # 配置文件在被 clone 的源码仓库中；缺失则直接失败并给出明确提示
+          test -f "$CONFIG_FILE" || { echo "ERROR: 找不到 $CONFIG_FILE，请先上传到仓库 defconfig/ 目录"; exit 1; }
+          cp -f $CONFIG_FILE .config
+          echo "=== 已载入精简配置 $CONFIG_FILE ==="
+
+          # 关键项校验：精简后必须保留 mtwifi 与硬件加速，缺一项立即失败
+          for key in kmod-mt_wifi kmod-conninfra mtwifi-cfg luci-app-mtwifi-cfg kmod-mediatek_hnat luci-app-turboacc-mtk; do
+            grep -q "^CONFIG_PACKAGE_${key}=y" .config || { echo "ERROR: 配置缺少关键包 $key，请检查 config"; exit 1; }
+          done
+          grep -q '^CONFIG_TARGET_DEVICE_mediatek_mt7981_DEVICE_cmcc_rax3000m=y' .config || { echo "ERROR: 未选中 RAX3000M NAND"; exit 1; }
+          echo "=== 核心校验通过：WiFi + 硬件加速 + RAX3000M NAND 均在 ==="
+
+          # 按 REMOVE_PACKAGES 追加移除不需要的包（在 make defconfig 之前改 .config）
+          if [ -n "$REMOVE_PACKAGES" ]; then
+            for pkg in $REMOVE_PACKAGES; do
+              # 把 CONFIG_PACKAGE_<pkg>=y 改成 is not set；同时处理子选项开关
+              sed -i "s/^CONFIG_PACKAGE_${pkg}=y/# CONFIG_PACKAGE_${pkg} is not set/" .config
+              sed -i "s/^CONFIG_PACKAGE_${pkg}=m/# CONFIG_PACKAGE_${pkg} is not set/" .config
+              echo "已移除插件包: $pkg"
+            done
+            echo "=== 裁剪后剩余启用的 LuCI 应用/主题 ==="
+            grep -E '^CONFIG_PACKAGE_(luci-app|luci-theme|luci-i18n)[A-Za-z0-9_-]*=y' .config || echo "(无)"
+          else
+            echo "REMOVE_PACKAGES 为空，保持默认配置原样"
+          fi
+
+          echo "=== 启用的机型 ==="
+          grep -E '^CONFIG_TARGET_DEVICE_mediatek_mt7981_DEVICE_.*=y' .config
+          echo "=== 保留的核心包 ==="
+          grep -E '^CONFIG_PACKAGE_(kmod-mt_wifi|mtwifi-cfg|kmod-mediatek_hnat|luci-app-turboacc-mtk)=y' .config
+
+      - name: 下载依赖包
+        id: package
+        run: |
+          cd $OPENWRT_PATH
+          make defconfig
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: 编译固件
+        id: compile
+        run: |
+          cd $OPENWRT_PATH
+          echo -e "$(nproc) thread compile"
+          make -j$(nproc) || make -j1 || make -j1 V=s
+          echo "status=success" >> $GITHUB_OUTPUT
+          echo "FILE_DATE=_$(date +'%Y%m%d%H%M')" >> $GITHUB_ENV
+
+      - name: 检查磁盘占用
+        if: (!cancelled())
+        run: df -hT
+
+      - name: 上传 bin 目录（可选）
+        uses: actions/upload-artifact@main
+        if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
+        with:
+          name: OpenWrt_bin${{ env.FILE_DATE }}
+          path: ${{ env.OPENWRT_PATH }}/bin
+
+      - name: 整理 RAX3000M NAND 固件
+        id: organize
+        if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+        run: |
+          SRC=$OPENWRT_PATH/bin/targets/mediatek/mt7981
+          cd "$SRC"
+          # 只挑 NAND 版（排除 rax3000m-emmc 算力版）：
+          # 匹配 *-cmcc_rax3000m-squashfs-*.bin，emmc 文件名含 -emmc- 不会被匹配
+          mkdir -p $GITHUB_WORKSPACE/firmware
+          cp -f *-cmcc_rax3000m-squashfs-*.bin $GITHUB_WORKSPACE/firmware/ 2>/dev/null
+          cp -f sha256sums $GITHUB_WORKSPACE/firmware/ 2>/dev/null || true
+          echo "FIRMWARE_PATH=$GITHUB_WORKSPACE/firmware" >> $GITHUB_ENV
+          echo "status=success" >> $GITHUB_OUTPUT
+          echo "=== RAX3000M NAND 产物 ==="
+          ls -lh $GITHUB_WORKSPACE/firmware/
+
+      - name: 上传固件到 Artifacts
+        uses: actions/upload-artifact@main
+        if: steps.organize.outputs.status == 'success' && !cancelled()
+        with:
+          name: RAX3000M-NAND${{ env.FILE_DATE }}
+          path: ${{ env.FIRMWARE_PATH }}
+
+      - name: 生成 Release 说明
+        id: tag
+        if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+        run: |
+          echo "release_tag=$(date +'%Y.%m.%d-%H%M')" >> $GITHUB_OUTPUT
+          cat > release.txt <<EOF
+          ## ImmortalWrt MT798X — CMCC RAX3000M (NAND 版)
+
+          - 源码：${REPO_URL}
+          - 分支：${REPO_BRANCH}
+          - 配置：${CONFIG_FILE}（单机型精简版：仅 RAX3000M NAND，保留 mtwifi 与硬件加速）
+          - 源码提交：${COMMIT_HASH}（${COMMIT_DATE}）
+
+          ### 下载说明
+          - \`*-factory.bin\`：从 breed / uboot 网页首次刷入时用
+          - \`*-sysupgrade.bin\`：已是本固件时升级用（可保留配置）
+          - \`sha256sums\`：校验值
+
+          ### 刷机提醒
+          - 仅适用于 RAX3000M **NAND 版**（128MB SPI-NAND / 512MB RAM），不适用于 eMMC 算力版
+          - 刷机前先备份配置与分区，确认 breed/uboot 通道可用
+          - 默认地址 192.168.1.1，用户 root，密码为空（直接回车）
+          EOF
+          echo "status=success" >> $GITHUB_OUTPUT
+
+      - name: 发布到 Releases
+        uses: ncipollo/release-action@v1
+        if: steps.tag.outputs.status == 'success' && !cancelled()
+        with:
+          name: RAX3000M-NAND ${{ env.FILE_DATE }}
+          tag: ${{ steps.tag.outputs.release_tag }}
+          allowUpdates: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+          artifacts: ${{ env.FIRMWARE_PATH }}/*
+          bodyFile: release.txt
+
+      - name: 清理旧的 workflow 运行记录
+        uses: Mattraks/delete-workflow-runs@main
+        with:
+          retain_days: 0
+          keep_minimum_runs: 2
